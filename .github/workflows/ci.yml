@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, hash, json, mbstring, zip
+          tools: composer
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            php -l "$file"
+          done < <(find . -type f -name '*.php' -not -path './vendor/*' -print0)
+
+      - name: Install dev dependencies (PHPUnit)
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Run PHPUnit 10 conformance and unit test suite
+        run: composer test
+
+      - name: Run standalone zero-dependency test runner
+        run: composer test:standalone
+
+      - name: Build and verify deterministic Clientexec release archive
+        run: |
+          set -euo pipefail
+          VERSION="$(php -r 'require "plugins/gateways/paymos/src/Constants.php"; echo \Paymos\Clientexec\Constants::PLUGIN_VERSION;')"
+          ZIP_PATH="dist/Paymos-Clientexec-${VERSION}.zip"
+          php scripts/build-zip.php --output="$ZIP_PATH"
+          unzip -t "$ZIP_PATH"
+          php -r '
+            $zipPath = $argv[1] ?? "";
+            $zip = new ZipArchive();
+            if ($zipPath === "" || $zip->open($zipPath) !== true) {
+              fwrite(STDERR, "Failed to open release zip: {$zipPath}\n");
+              exit(1);
+            }
+            $required = [
+              "plugins/gateways/paymos/PluginPaymos.php",
+              "plugins/gateways/paymos/PluginPaymosCallback.php",
+              "plugins/gateways/paymos/callback.php",
+              "plugins/gateways/paymos/src/Constants.php",
+            ];
+            foreach ($required as $req) {
+              if ($zip->locateName($req) === false) {
+                fwrite(STDERR, "Missing required file in archive: {$req}\n");
+                exit(1);
+              }
+            }
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+              $name = $zip->getNameIndex($i);
+              if (preg_match("#(^|/)(tests|vendor|\.github|scripts|dist)(/|$)|(^|/)(composer\.json|phpunit\.xml\.dist|\.gitignore)$#", $name)) {
+                fwrite(STDERR, "Non-runtime file found in release zip: {$name}\n");
+                exit(1);
+              }
+            }
+            $zip->close();
+            echo "Verified Clientexec release archive cleanly: {$zipPath}\n";
+          ' -- "$ZIP_PATH"

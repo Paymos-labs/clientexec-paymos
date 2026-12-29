@@ -1,8 +1,7 @@
 <?php
 
 /**
- * Standalone zero-dependency test runner for Paymos Clientexec Gateway plugin.
- * Executes every PHPUnit-compatible tests/*Test.php suite without requiring Composer.
+ * Standalone test runner for Paymos Clientexec Gateway plugin (PHP 8.1-8.4).
  *
  * @link    https://paymos.io/docs/overview
  * @license https://opensource.org/licenses/MIT MIT License

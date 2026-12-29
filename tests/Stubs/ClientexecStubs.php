@@ -15,7 +15,7 @@ declare(strict_types=1);
 if (!class_exists('CE_Lib', false)) {
     class CE_Lib
     {
-        /** @var list<array{level:int, message:string}> */
+        /** @var list<array{level: int, message: string}> */
         public static array $logs = [];
 
         public static function log(int $level, string $message): void
@@ -26,6 +26,30 @@ if (!class_exists('CE_Lib', false)) {
         public static function resetLogs(): void
         {
             self::$logs = [];
+        }
+    }
+}
+
+if (!class_exists('ClientexecUserStub', false)) {
+    class ClientexecUserStub
+    {
+        private bool $admin;
+        private string $language;
+
+        public function __construct(bool $admin = false, string $language = 'en')
+        {
+            $this->admin = $admin;
+            $this->language = $language;
+        }
+
+        public function isAdmin(): bool
+        {
+            return $this->admin;
+        }
+
+        public function getLanguage(): string
+        {
+            return $this->language;
         }
     }
 }
@@ -96,13 +120,13 @@ if (!class_exists('PluginGateway', false)) {
         public string $amount = '';
         public string $transactionId = '';
 
-        /** @var list<array{amount:string, message:string, transaction_id:string}> */
+        /** @var list<array{amount: string, message: string, transaction_id: string}> */
         public array $acceptedPayments = [];
 
         /** @var list<string> */
         public array $rejectedPayments = [];
 
-        /** @var list<array{amount:string, message:string, transaction_id:string}> */
+        /** @var list<array{amount: string, message: string, transaction_id: string}> */
         public array $refundedPayments = [];
 
         /** @var list<string> */
@@ -133,8 +157,8 @@ if (!class_exists('PluginGateway', false)) {
         public function paymentAccepted(string|float|int $amount, string $message, string $transactionId = ''): void
         {
             $this->acceptedPayments[] = [
-                'amount'         => (string) $amount,
-                'message'        => $message,
+                'amount' => (string) $amount,
+                'message' => $message,
                 'transaction_id' => $transactionId,
             ];
         }
@@ -147,8 +171,8 @@ if (!class_exists('PluginGateway', false)) {
         public function PaymentRefunded(string|float|int $amount, string $message, string $transactionId = ''): void
         {
             $this->refundedPayments[] = [
-                'amount'         => (string) $amount,
-                'message'        => $message,
+                'amount' => (string) $amount,
+                'message' => $message,
                 'transaction_id' => $transactionId,
             ];
         }

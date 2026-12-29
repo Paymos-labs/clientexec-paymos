@@ -17,6 +17,10 @@ namespace {
         define('PAYMOS_CLIENTEXEC_CALLBACK_NO_AUTO_DISPATCH', true);
     }
 
+    $pluginDir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'plugins' . DIRECTORY_SEPARATOR . 'gateways' . DIRECTORY_SEPARATOR . 'paymos';
+    require_once $pluginDir . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Autoloader.php';
+    \Paymos\Clientexec\Internal\Autoloader::register();
+
     $vendorAutoload = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
     if (is_file($vendorAutoload)) {
         require_once $vendorAutoload;
@@ -30,28 +34,10 @@ namespace {
             if (is_file($path)) {
                 require_once $path;
             }
-
-            return;
-        }
-
-        $corePrefix = 'Paymos\\Clientexec\\';
-        if (str_starts_with($class, $corePrefix)) {
-            $relative = substr($class, strlen($corePrefix));
-            $path = dirname(__DIR__)
-                . DIRECTORY_SEPARATOR . 'plugins'
-                . DIRECTORY_SEPARATOR . 'gateways'
-                . DIRECTORY_SEPARATOR . 'paymos'
-                . DIRECTORY_SEPARATOR . 'src'
-                . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, $relative) . '.php';
-            if (is_file($path)) {
-                require_once $path;
-            }
         }
     });
 
     require_once __DIR__ . DIRECTORY_SEPARATOR . 'Stubs' . DIRECTORY_SEPARATOR . 'ClientexecStubs.php';
-
-    $pluginDir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'plugins' . DIRECTORY_SEPARATOR . 'gateways' . DIRECTORY_SEPARATOR . 'paymos';
     require_once $pluginDir . DIRECTORY_SEPARATOR . 'PluginPaymos.php';
     require_once $pluginDir . DIRECTORY_SEPARATOR . 'PluginPaymosCallback.php';
     require_once $pluginDir . DIRECTORY_SEPARATOR . 'callback.php';

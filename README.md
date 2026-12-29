@@ -1,73 +1,83 @@
-# Paymos Payments for Clientexec
+# Paymos for Clientexec
 
-Zero-dependency PHP 8.1+ payment gateway plugin integrating [Paymos](https://paymos.io) custodial crypto checkout into **Clientexec**.
+**English** | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Español](README.es.md) | [Deutsch](README.de.md) | [Türkçe](README.tr.md)
 
-## Capabilities
+Official Paymos custodial crypto payment gateway plugin for **Clientexec**, powered by [`paymos/php-sdk`](https://github.com/Paymos-labs/php-sdk).
 
-- **Supported settlement assets:** 4 stablecoins (`USDT`, `USDC`, `USD1`, `DAI`; 2 decimal places) kept strictly separate from gold-backed `XAUT` (6 decimal places).
-- **Networks:** 13 mainnet deposit networks (`TRC20`, `ERC20`, `BEP20`, `POLYGON`, `ARBITRUM`, `OPTIMISM`, `BASE`, `AVAX`, `SOL`, `TON`, `NEAR`, `SUI`, `PLASMA`) and 11 withdrawal networks (`NEAR` and `SUI` are deposit-only).
-- **Fiat invoicing:** All 45 Paymos ISO 4217 fiat currencies (`JPY`, `KRW`, `VND`, `CLP` at 0dp; `BHD`, `KWD` at 3dp; 39 currencies at 2dp).
-- **Single API origin:** `https://api.paymos.io` for both Production (`pk_live_*` / `sk_live_*`) and Sandbox (`pk_test_*` / `sk_test_*`).
-- **Refunds:** Native Clientexec `credit()` integration posting server-calculated `full` or `overpayment` refunds via `POST /v1/refunds`.
-- **Fail-closed webhook security:**
-  - Constant-time `X-Webhook-Signature` HMAC-SHA256 verification with primary + rotated previous `whsec_*` secret support and zero secret-presence oracle (`401`).
-  - Atomic `flock(LOCK_EX)` claim-before-dispatch deduplication (`409` on concurrent `in_progress`, claim rollback on failure).
-  - Mandatory reverse-verification (`GET /v1/invoices/{invoice_id}`) on all terminal `invoice.*` events (`invoice.paid`, `invoice.paid_over`, `invoice.underpaid`, `invoice.expired`, `invoice.cancelled`), never called on `invoice.paid_late` (note-only without reopening).
-  - Strict cross-environment isolation (`is_test` boolean validation against active gateway environment and stored invoice snapshot) with `manual_review` note + `200 OK` commit on mismatch.
-  - Linear `O(N)` secret redaction across logs and RFC 9457 `application/problem+json; charset=utf-8` responses.
+Accept **4 stablecoins (`USDT`, `USDC`, `USD1`, `DAI`)** and **gold-backed `XAUT`** across 13 mainnet deposit networks (11 networks for payouts; NEAR and Sui are deposit-only). Once an on-chain deposit confirms, the plugin verifies it live against the Paymos API and settles the Clientexec invoice natively via `PluginGateway::paymentAccepted()`.
 
-## Installation
+## Requirements
 
-1. Download or build the deterministic release archive:
-   ```bash
-   php scripts/build-zip.php
-   ```
-2. Extract the archive into your Clientexec root directory so the files live at:
+- Clientexec with PHP **8.1, 8.2, 8.3, or 8.4**
+- PHP extensions: `curl`, `hash`, `json`, `mbstring`, `openssl`, and `pdo`
+- An **HTTPS** Clientexec installation URL — plain HTTP origins are rejected by One-Click Connect
+- A Paymos account with the target project selected in the Paymos Dashboard
+
+No Composer step is required on the Clientexec server: each release archive bundles `paymos/php-sdk` (`^1.14`) under `plugins/gateways/paymos/vendor/paymos/php-sdk/` with `bundle-manifest.json` and prepends its own autoloader so older SDK copies in a host directory cannot shadow it. Admin and checkout strings ship in 6 locales: English (`en`), Russian (`ru`), German (`de`), Spanish (`es`), Turkish (`tr`), and Simplified Chinese (`zh-Hans`).
+
+## Install and connect
+
+1. Download the latest `paymos-clientexec-vX.Y.Z.zip` release package from [GitHub Releases](https://github.com/Paymos-labs/clientexec-paymos/releases/latest).
+2. Extract the archive into your Clientexec root directory so the layout matches:
+
    ```text
    plugins/gateways/paymos/
-   ├── PluginPaymos.php
-   ├── PluginPaymosCallback.php
-   ├── callback.php
-   └── src/
-       ├── Client.php
-       ├── Constants.php
-       ├── FileStateStore.php
-       ├── PaymosException.php
-       ├── ProblemDetails.php
-       ├── Redactor.php
-       ├── Signer.php
-       ├── StateStoreInterface.php
-       ├── WebhookProcessor.php
-       └── WebhookVerifier.php
+     PluginPaymos.php
+     PluginPaymosCallback.php
+     callback.php
+     src/
+     lang/
+     vendor/paymos/php-sdk/
    ```
-3. In Clientexec admin, open **Settings -> Plugins -> Payment Processors -> Paymos**:
-   - **API Key:** `pk_live_*` (Production) or `pk_test_*` (Sandbox)
-   - **API Secret:** `sk_live_*` or `sk_test_*` (write-only password field)
-   - **Project ID:** `prj_*`
-   - **Webhook Secret:** `whsec_*` (write-only password field)
-   - **Previous Webhook Secret (optional):** previous `whsec_*` during rotation
-   - **State Storage Directory (optional):** private writable directory outside your webroot for atomic `flock()` state persistence
-4. In the Paymos Dashboard, configure your project webhook URL:
-   ```text
-   https://<your-clientexec-domain>/plugins/gateways/paymos/callback.php
-   ```
+
+3. Open **Settings → Plugins → Payment Processors → Paymos** in Clientexec.
+4. Select your project in the Paymos Dashboard, then click **Connect Paymos** inside the Paymos processor settings and approve this Clientexec installation.
+
+Every installation downloads the same package with zero embedded credentials or secrets. A single approval provisions both **Sandbox** and **Live** environments atomically and registers the signed webhook endpoint:
+
+```text
+https://<your-clientexec-domain>/plugins/gateways/paymos/callback.php
+```
+
+After connecting, the gateway settings expose only **Signup Name**, **Mode** (`Sandbox` or `Live`), and the **One-Click Connection** status — there are no manual API key, API secret, project ID, or webhook secret fields.
+
+## Encrypted credential storage
+
+Provisioned Sandbox and Live credentials and temporary device-flow state are sealed in authenticated **AES-256-GCM** envelopes (`Paymos\Plugin\AesGcmEnvelope`) keyed from Clientexec's encryption key (`INSTALLED_ENCRYPTION_KEY`, `NE_Settings`, or `config.php`) and stored in `paymos_clientexec_settings`. Secrets are redacted from logs, debug output (`__debugInfo`), and HTTP responses.
+
+## Checkout, webhooks, and reconciliation
+
+- **Crash-safe checkout (`singlepayment`):** Persists a `creating` intent before sending `POST /v1/invoices`, normalizes line items via `InvoicePresentation::normalizeProducts()`, and replays the identical payload if an HTTP response is lost.
+- **Fail-closed replacement:** When the invoice amount, currency, mode, or project changes — or a previous Paymos invoice expires — the gateway closes the prior invoice via `InvoiceReplacement::close()` before minting a new one.
+- **Multi-environment signed webhooks (`PluginPaymosCallback` & `callback.php`):**
+  - Verifies `X-Webhook-Signature` across Sandbox and Live using `MultiEnvironmentWebhookVerifier` (constant-time HMAC-SHA256, dual-`v1=` rotation, 300-second window) with owner-fenced deduplication in `paymos_clientexec_webhook_events` (`200` on committed duplicate, `409` on in-flight delivery, `401` on invalid/stale signature).
+  - Enforces strict `is_test` and active-mode isolation via `EnvironmentGuard` (cross-environment events record an idempotent manual-review note and never settle the invoice).
+  - Reverse-verifies terminal invoice events via `GET /v1/invoices/{id}` (`InvoiceReverseVerifier`), checks amounts with `AmountGuard`, calls `PluginGateway::paymentAccepted()` at most once, and handles `invoice.paid_late` strictly as an idempotent note without reopening the invoice.
+- **Scheduled reconciliation (`runScheduledReconciliation`):** Throttled to 600 seconds (30-second jitter), sweeps up to 50 unpaid Paymos invoices from the last 24 hours and reconciles pending refunds.
+
+## Async-safe refunds
+
+Supports server-calculated `full` and `overpayment` (`paid_over`) refunds via `POST /v1/refunds`, sending funds strictly to the verified `first_sender` of the original deposit:
+
+- Rejects unmanaged fields (`address`, `destination_address`, `network`, `parts`, `crypto_amount`, `recipient`, `wallet`) and arbitrary partial amounts before any API call.
+- `PluginPaymos::credit()` never marks a Clientexec invoice refunded while a Paymos refund is `created`, `processing`, or `unknown`. Once Paymos confirms `completed` (via signed `withdrawal.completed` webhook or scheduled reconciliation), `RefundAdapter::applyCompleted()` projects the `full` refund once via `PluginGateway::PaymentRefunded()` or records a note for `overpayment` while keeping the invoice paid.
+- Discovers refunds created directly in the Paymos Dashboard via `RefundDiscovery` with strict 4-condition cross-environment isolation before any local projection.
 
 ## Testing
 
-No external runtime dependencies are required:
-
 ```bash
-# Standalone zero-dependency test runner (PHP 8.1-8.4)
-php tests/run.php
+# Run standalone test suite (PHP 8.1-8.4) with local or cloned paymos/php-sdk
+PAYMOS_SDK_SRC=/path/to/php-sdk/src php tests/run.php
 
-# Or with PHPUnit 10 via Composer
-composer install
-composer test
-
-# Build deterministic release ZIP
-php scripts/build-zip.php --output=dist/paymos-clientexec.zip
+# Validate composer metadata
+composer validate --strict
 ```
 
-## License
+## Links & License
 
-MIT License. Copyright (c) 2026 Paymos Labs.
+- [Documentation](https://paymos.io/docs/overview)
+- [Source & Issues](https://github.com/Paymos-labs/clientexec-paymos)
+- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md)
+- [Support](mailto:support@paymos.io)
+- License: [MIT](LICENSE) — © 2026 Paymos Labs

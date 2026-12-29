@@ -3,7 +3,7 @@
 /**
  * Paymos Payments for Clientexec — HTTP Webhook Callback Entrypoint.
  *
- * Configure this endpoint in Paymos Dashboard -> Webhooks:
+ * Provisioned automatically via One-Click Connect:
  *   https://<your-clientexec-domain>/plugins/gateways/paymos/callback.php
  *
  * @package Paymos\Clientexec
@@ -15,14 +15,12 @@
 
 declare(strict_types=1);
 
-use Paymos\Clientexec\ProblemDetails;
-
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'PluginPaymosCallback.php';
 
 /**
  * Emit a Paymos webhook HTTP response with explicit http_response_code() and safe headers.
  *
- * @param array{status:int, headers:array<string, string>, body:string} $response
+ * @param array{status: int, headers: array<string, string>, body: string} $response
  */
 function paymos_clientexec_emit_http_response(array $response): void
 {
@@ -42,10 +40,10 @@ function paymos_clientexec_emit_http_response(array $response): void
 }
 
 /**
- * Execute the Clientexec Paymos callback handler and emit the resulting HTTP status/body.
+ * Execute the Clientexec Paymos callback handler and emit the resulting HTTP status and body.
  *
  * @param array<int|string, mixed>|null $headers
- * @return array{status:int, headers:array<string, string>, body:string, outcome:string, event_id:?string, event_type:?string}
+ * @return array{status: int, headers: array<string, string>, body: string, data: array<string, mixed>, duplicate: bool}
  */
 function paymos_clientexec_handle_callback(
     ?PluginPaymosCallback $callback = null,
@@ -58,21 +56,18 @@ function paymos_clientexec_handle_callback(
         $handler = $callback ?? new PluginPaymosCallback();
         // Suppress inner emission so paymos_clientexec_emit_http_response() emits at most once.
         $response = $handler->processCallback($method, $headers, $rawBody, false);
-    } catch (\Throwable) {
-        $problem = ProblemDetails::create(
-            500,
-            'webhook_processing_failed',
-            'Unable to process webhook event.',
-            'Internal Server Error'
-        )->toHttpResponse();
-
+    } catch (\Throwable $e) {
+        $data = ['error' => 'internal_error'];
         $response = [
-            'status'     => $problem['status'],
-            'headers'    => $problem['headers'],
-            'body'       => $problem['body'],
-            'outcome'    => 'unhandled_exception',
-            'event_id'   => null,
-            'event_type' => null,
+            'status' => 500,
+            'headers' => [
+                'Content-Type' => 'application/json; charset=utf-8',
+                'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'no-store',
+            ],
+            'body' => (string) json_encode($data, JSON_UNESCAPED_SLASHES),
+            'data' => $data,
+            'duplicate' => false,
         ];
     }
 
@@ -89,7 +84,7 @@ function paymos_clientexec_handle_callback(
  *
  * @param callable(string): void|null $frontLoader
  * @param callable(): void|null       $standaloneDispatcher
- * @return 'front'|'standalone'
+ * @return string 'front' or 'standalone'
  */
 function paymos_clientexec_dispatch_entrypoint(
     string $ceFrontPath,

@@ -1,0 +1,209 @@
+name: Release Package
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, hash, json, mbstring, openssl, pdo, pdo_sqlite, zip
+
+      - name: Clone pinned paymos/php-sdk
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.14.1 https://github.com/Paymos-labs/php-sdk.git "$RUNNER_TEMP/sdk"
+          SDK_COMMIT="$(git -C "$RUNNER_TEMP/sdk" rev-parse HEAD)"
+          echo "SDK_COMMIT=$SDK_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Vendor paymos/php-sdk and generate bundle-manifest.json
+        run: |
+          set -euo pipefail
+          php <<'PHP'
+          <?php
+          declare(strict_types=1);
+
+          $sdkRoot = rtrim((string) getenv('RUNNER_TEMP'), '/\\') . '/sdk';
+          $sdkCommit = strtolower(trim((string) getenv('SDK_COMMIT')));
+          $vendorRoot = getcwd() . '/plugins/gateways/paymos/vendor';
+          $sdkDest = $vendorRoot . '/paymos/php-sdk';
+
+          $versionFile = $sdkRoot . '/src/Version.php';
+          $versionText = file_get_contents($versionFile);
+          if (!is_string($versionText) || preg_match("/public\\s+const\\s+VERSION\\s*=\\s*'(\\d+\\.\\d+\\.\\d+)'\\s*;/", $versionText, $m) !== 1) {
+              fwrite(STDERR, "Unable to parse Version.php\n");
+              exit(1);
+          }
+          $sdkVersion = $m[1];
+
+          $copyTree = static function (string $src, string $dst) use (&$copyTree): void {
+              if (!is_dir($dst) && !mkdir($dst, 0755, true) && !is_dir($dst)) {
+                  throw new RuntimeException('Failed to create directory: ' . $dst);
+              }
+              foreach (scandir($src) ?: [] as $entry) {
+                  if ($entry === '.' || $entry === '..') {
+                      continue;
+                  }
+                  $from = $src . '/' . $entry;
+                  $to = $dst . '/' . $entry;
+                  if (is_dir($from)) {
+                      $copyTree($from, $to);
+                  } else {
+                      copy($from, $to);
+                  }
+              }
+          };
+
+          $copyTree($sdkRoot . '/src', $sdkDest . '/src');
+          copy($sdkRoot . '/LICENSE', $sdkDest . '/LICENSE');
+
+          $autoload = <<<'AUTOLOAD'
+          <?php
+
+          spl_autoload_register(static function ($class) {
+              $prefix = 'Paymos\\';
+              if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
+                  return;
+              }
+              if (strncmp($class, 'Paymos\\Clientexec\\', strlen('Paymos\\Clientexec\\')) === 0) {
+                  return;
+              }
+
+              $relative = substr($class, strlen($prefix));
+              $file = __DIR__ . '/paymos/php-sdk/src/' . str_replace('\\', '/', $relative) . '.php';
+              if (is_readable($file)) {
+                  require_once $file;
+              }
+          });
+          AUTOLOAD;
+          file_put_contents($vendorRoot . '/autoload.php', $autoload . "\n");
+
+          $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($sdkDest, FilesystemIterator::SKIP_DOTS));
+          $relPaths = [];
+          foreach ($it as $fileInfo) {
+              if ($fileInfo->isFile()) {
+                  $relPaths[] = str_replace('\\', '/', substr($fileInfo->getPathname(), strlen($sdkDest) + 1));
+              }
+          }
+          sort($relPaths, SORT_STRING);
+
+          $fileEntries = [];
+          $digestLines = [];
+          foreach ($relPaths as $rel) {
+              $full = $sdkDest . '/' . $rel;
+              $sha = strtolower((string) hash_file('sha256', $full));
+              $size = (int) filesize($full);
+              $fileEntries[] = ['path' => $rel, 'sha256' => $sha, 'size' => $size];
+              $digestLines[] = $rel . "\n" . $sha . "\n" . $size;
+          }
+          $bundleSha = strtolower(hash('sha256', implode("\n", $digestLines) . "\n"));
+
+          $manifest = [
+              'schema' => 1,
+              'package' => 'paymos/php-sdk',
+              'version' => $sdkVersion,
+              'tag' => 'v' . $sdkVersion,
+              'source_commit' => $sdkCommit,
+              'sha256' => $bundleSha,
+              'files' => $fileEntries,
+          ];
+          file_put_contents(
+              $sdkDest . '/bundle-manifest.json',
+              json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+          );
+          PHP
+
+      - name: Verify test suite against vendored SDK
+        run: |
+          set -euo pipefail
+          unset PAYMOS_SDK_SRC
+          php tests/run.php
+
+      - name: Build deterministic release ZIP and SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_NAME="paymos-clientexec-${TAG}.zip"
+          ZIP_PATH="dist/${ZIP_NAME}"
+
+          ZIP_PATH="$ZIP_PATH" php <<'PHP'
+          <?php
+          declare(strict_types=1);
+
+          $zipPath = (string) getenv('ZIP_PATH');
+          $root = getcwd();
+          $fixedTime = gmmktime(0, 0, 0, 1, 1, 1980);
+
+          $entries = [];
+          $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root . '/plugins', FilesystemIterator::SKIP_DOTS));
+          foreach ($it as $fileInfo) {
+              if ($fileInfo->isFile()) {
+                  $rel = str_replace('\\', '/', substr($fileInfo->getPathname(), strlen($root) + 1));
+                  $entries[] = $rel;
+              }
+          }
+          foreach (glob($root . '/README*.md') ?: [] as $readme) {
+              if (is_file($readme)) {
+                  $entries[] = basename($readme);
+              }
+          }
+          foreach (['CHANGELOG.md', 'LICENSE', 'SECURITY.md'] as $doc) {
+              if (is_file($root . '/' . $doc)) {
+                  $entries[] = $doc;
+              }
+          }
+          $entries = array_values(array_unique($entries));
+          sort($entries, SORT_STRING);
+
+          $zip = new ZipArchive();
+          if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+              fwrite(STDERR, 'Failed to create ZIP: ' . $zipPath . "\n");
+              exit(1);
+          }
+
+          foreach ($entries as $rel) {
+              $full = $root . '/' . $rel;
+              $zip->addFile($full, $rel);
+              $zip->setMtimeName($rel, $fixedTime);
+              $zip->setCompressionName($rel, ZipArchive::CM_DEFLATE, 9);
+          }
+          $zip->close();
+          PHP
+
+          (cd dist && sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          unzip -t "${ZIP_PATH}"
+
+      - name: Upload release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_PATH="dist/paymos-clientexec-${TAG}.zip"
+          SHA_PATH="${ZIP_PATH}.sha256"
+
+          FOUND=0
+          for i in $(seq 1 12); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              FOUND=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$FOUND" -ne 1 ]; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+
+          gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" --clobber

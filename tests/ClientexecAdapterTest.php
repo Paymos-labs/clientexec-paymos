@@ -1,7 +1,8 @@
 <?php
 
 /**
- * Paymos Payments for Clientexec — Native Adapter End-to-End & Deterministic ZIP Test Suite.
+ * Paymos Payments for Clientexec — Native Adapter, Connect UI, Crash-Safe Checkout,
+ * Async-Safe Refunds, Reconciler, RefundDiscovery (Contract 2b), and 6-Locale Test Suite.
  *
  * @package Paymos\Clientexec\Tests
  * @link    https://paymos.io/docs/overview
@@ -16,10 +17,19 @@ namespace Paymos\Clientexec\Tests;
 
 use CE_Lib;
 use ClientexecSettingsStub;
-use Paymos\Clientexec\Constants;
-use Paymos\Clientexec\FileStateStore;
-use Paymos\Clientexec\PaymosException;
-use Paymos\Clientexec\WebhookVerifier;
+use ClientexecUserStub;
+use Paymos\Clientexec\Internal\Config;
+use Paymos\Clientexec\Internal\CredentialStore;
+use Paymos\Clientexec\Internal\InMemoryDbDriver;
+use Paymos\Clientexec\Internal\RefundAdapter;
+use Paymos\Clientexec\Internal\RefundIntentStore;
+use Paymos\Clientexec\Internal\SnapshotStore;
+use Paymos\Clientexec\Internal\Translation;
+use Paymos\Http\HttpResponse;
+use Paymos\Http\MockTransport;
+use Paymos\Plugin\InvoiceReplacementBlockedException;
+use Paymos\Plugin\RefundCoordinator;
+use Paymos\Plugin\RefundStates;
 use PHPUnit\Framework\TestCase;
 use PluginGateway;
 use PluginPaymos;
@@ -28,570 +38,1028 @@ use PluginPaymosCallback;
 final class ClientexecAdapterTest extends TestCase
 {
     private const NOW = 1700000000;
-    private const API_KEY = 'pk_live_ce_key_1';
-    private const API_SECRET = 'sk_live_ce_secret_1';
-    private const PROJECT_ID = 'prj_ce_1';
-    private const WEBHOOK_SECRET = 'whsec_ce_webhook_secret_1';
-
-    private string $tempDir = '';
+    private const ENC_KEY = 'ce-adapter-encryption-key-material-32bytes';
+    private const LIVE_WHSEC = 'whsec_clientexec_live_secret_123';
+    private const SANDBOX_WHSEC = 'whsec_clientexec_sandbox_secret_456';
 
     protected function setUp(): void
     {
         CE_Lib::resetLogs();
-        $this->tempDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'paymos-ce-e2e-' . bin2hex(random_bytes(6));
-        mkdir($this->tempDir, 0700, true);
     }
 
-    protected function tearDown(): void
+    public function testGetVariablesHasZeroManualSecretFieldsAndExposesConnectAndMode(): void
     {
-        if ($this->tempDir !== '' && is_dir($this->tempDir)) {
-            foreach (glob($this->tempDir . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
-                @unlink($f);
-            }
-            @rmdir($this->tempDir);
-        }
-    }
+        $db = new InMemoryDbDriver();
+        $plugin = new PluginPaymos(new ClientexecUserStub(true, 'en'), new ClientexecSettingsStub());
+        $plugin->setDbDriver($db)->setKeyProvider(static fn (): string => self::ENC_KEY);
 
-    public function testGetVariablesExposesWriteOnlySecretsAndCallbackMetadata(): void
-    {
-        $plugin = new PluginPaymos(null, new ClientexecSettingsStub());
         $vars = $plugin->getVariables();
 
         self::assertArrayHasKey('Plugin Name', $vars);
-        self::assertArrayHasKey('API Key', $vars);
-        self::assertArrayHasKey('API Secret', $vars);
-        self::assertArrayHasKey('Project ID', $vars);
-        self::assertArrayHasKey('Webhook Secret', $vars);
-        self::assertArrayHasKey('Previous Webhook Secret', $vars);
+        self::assertArrayHasKey('Signup Name', $vars);
+        self::assertArrayHasKey('mode', $vars);
+        self::assertArrayHasKey('One-Click Connect', $vars);
         self::assertArrayHasKey('Callback URL', $vars);
 
-        self::assertSame('password', $vars['API Secret']['type']);
-        self::assertSame('password', $vars['Webhook Secret']['type']);
-        self::assertSame('password', $vars['Previous Webhook Secret']['type']);
         self::assertSame('plugins/gateways/paymos/callback.php', $vars['Callback URL']['value']);
-    }
+        self::assertSame('sandbox', $vars['mode']['value']);
+        self::assertArrayHasKey('sandbox', $vars['mode']['options']);
+        self::assertArrayHasKey('live', $vars['mode']['options']);
 
-    public function testSinglepaymentCreatesSignedInvoiceSavesSnapshotAndReturnsVerifiedRedirect(): void
-    {
-        $requests = [];
-        $transport = static function (string $method, string $url, array $headers, string $body) use (&$requests): array {
-            $requests[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
-
-            return [
-                'status' => 201,
-                'body'   => json_encode([
-                    'invoice_id'  => 'inv_ce_1001',
-                    'project_id'  => self::PROJECT_ID,
-                    'status'      => 'awaiting_client',
-                    'is_test'     => false,
-                    'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_1001',
-                    'order'       => [
-                        'external_id' => 'ce-inv-1001',
-                        'amount'      => '79.50',
-                        'currency'    => 'USD',
-                    ],
-                ], JSON_THROW_ON_ERROR),
-            ];
-        };
-
-        $store = new FileStateStore($this->tempDir);
-        $plugin = new PluginPaymos(null, new ClientexecSettingsStub());
-        $plugin->setTransport($transport);
-        $plugin->setStateStore($store);
-        $plugin->setClock(static fn(): int => self::NOW);
-
-        $html = $plugin->singlepayment([
-            'plugin_paymos_API Key'       => self::API_KEY,
-            'plugin_paymos_API Secret'    => self::API_SECRET,
-            'plugin_paymos_Project ID'    => self::PROJECT_ID,
-            'invoiceNumber'               => '1001',
-            'invoiceTotal'                => '79.50',
-            'userCurrency'                => 'USD',
-            'userID'                      => 42,
-            'invoiceviewURLSuccess'       => 'https://billing.example.com/index.php?fuse=billing&view=invoice&id=1001',
-        ]);
-
-        self::assertCount(1, $requests);
-        self::assertSame('POST', $requests[0]['method']);
-        self::assertSame('https://api.paymos.io/v1/invoices', $requests[0]['url']);
-        self::assertStringContainsString('HMAC-SHA256 ' . self::API_KEY . ':', $requests[0]['headers']['Authorization'] ?? '');
-        self::assertSame((string) self::NOW, $requests[0]['headers']['X-Request-Timestamp'] ?? '');
-
-        $sentBody = json_decode($requests[0]['body'], true, 16, JSON_THROW_ON_ERROR);
-        self::assertSame(self::PROJECT_ID, $sentBody['project_id']);
-        self::assertSame('79.50', $sentBody['amount']);
-        self::assertSame('USD', $sentBody['currency']);
-        self::assertSame('ce-inv-1001', $sentBody['external_order_id']);
-        self::assertSame('ce-user-42', $sentBody['client_id']);
-
-        $checkoutUrl = $plugin->getLastCheckoutUrl();
-        self::assertNotNull($checkoutUrl);
-        self::assertStringContainsString('https://checkout.paymos.io/invoice/inv_ce_1001?returnUrl=', $checkoutUrl);
-        self::assertStringContainsString(htmlspecialchars($checkoutUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), $html);
-
-        $saved = $store->findOrderAttempt('ce-inv-1001');
-        self::assertNotNull($saved);
-        self::assertSame('1001', $saved['order_id']);
-        self::assertSame('inv_ce_1001', $saved['invoice_id']);
-        self::assertFalse($saved['is_test']);
-        self::assertSame(self::PROJECT_ID, $saved['project_id']);
-        self::assertSame('79.50', $saved['amount']);
-        self::assertSame('USD', $saved['currency']);
-
-        // Rejects untrusted payment_url returned by upstream API
-        $evilPlugin = new PluginPaymos(null, new ClientexecSettingsStub());
-        $evilPlugin->setTransport(static fn(): array => [
-            'status' => 201,
-            'body'   => json_encode([
-                'invoice_id'  => 'inv_ce_evil',
-                'project_id'  => self::PROJECT_ID,
-                'status'      => 'awaiting_client',
-                'is_test'     => false,
-                'payment_url' => 'https://phishing.example.com/invoice/inv_ce_evil',
-            ], JSON_THROW_ON_ERROR),
-        ]);
-        $evilPlugin->setStateStore($store);
-        try {
-            $evilPlugin->singlepayment([
-                'plugin_paymos_API Key'    => self::API_KEY,
-                'plugin_paymos_API Secret' => self::API_SECRET,
-                'plugin_paymos_Project ID' => self::PROJECT_ID,
-                'invoiceNumber'            => '1002',
-                'invoiceTotal'             => '10.00',
-                'userCurrency'             => 'USD',
-            ]);
-            self::fail('Expected untrusted payment_url to throw PaymosException');
-        } catch (PaymosException $e) {
-            self::assertSame('untrusted_checkout_url', $e->getErrorCode());
+        // ZERO manual API Key / API Secret / Project ID / Webhook Secret / password fields
+        foreach (['API Key', 'API Secret', 'Project ID', 'Webhook Secret', 'Previous Webhook Secret', 'State Storage Directory'] as $forbidden) {
+            self::assertArrayNotHasKey($forbidden, $vars, "Manual secret field '{$forbidden}' MUST NOT exist");
+        }
+        foreach ($vars as $name => $field) {
+            self::assertNotSame('password', $field['type'] ?? '', "Field '{$name}' must not be a manual password secret field");
         }
     }
 
-    public function testCallbackReverseVerifiesSettlesOnceBlocksRollbackAndNotesPaidLateWithoutGet(): void
+    public function testAdminConnectAndRefundRoutesEnforceAdminAndCsrf(): void
     {
-        $store = new FileStateStore($this->tempDir);
-        $store->saveOrderAttempt('ce-inv-2001', [
-            'order_id'   => '2001',
-            'invoice_id' => 'inv_ce_2001',
-            'is_test'    => false,
-            'project_id' => self::PROJECT_ID,
-            'amount'     => '125.00',
-            'currency'   => 'EUR',
-            'status'     => 'awaiting_client',
+        $db = new InMemoryDbDriver();
+        $transport = new MockTransport([
+            self::jsonResponse(200, [
+                'device_code' => 'dev_ce_admin_1',
+                'user_code' => 'ADMN-1111',
+                'verification_uri_complete' => 'https://app.paymos.io/connect/cms/verify?user_code=ADMN-1111',
+                'expires_in' => 600,
+                'interval' => 5,
+            ]),
+            self::jsonResponse(200, [
+                'paymos_config' => [
+                    'plugin' => 'clientexec',
+                    'source_url' => 'https://ce.example.com',
+                    'environments' => self::sampleCredentials(),
+                ],
+            ]),
         ]);
 
-        $getCalls = [];
-        $currentRemoteStatus = 'paid';
-        $transport = static function (string $method, string $url) use (&$getCalls, &$currentRemoteStatus): array {
-            $getCalls[] = $method . ' ' . $url;
+        $prevSession = $_SESSION ?? null;
+        try {
+            // Non-admin rejected with 403
+            $_SESSION = ['sessionHash' => 'tok'];
+            $nonAdmin = new PluginPaymos(new ClientexecUserStub(false, 'en'), new ClientexecSettingsStub());
+            $nonAdmin->setDbDriver($db)->setTransport($transport)->setKeyProvider(static fn (): string => self::ENC_KEY);
+            self::assertSame(403, $nonAdmin->connectStart(['source_url' => 'https://ce.example.com', 'csrf_token' => 'tok'])['status']);
+            self::assertSame(403, $nonAdmin->refundPanel('1001')['status']);
 
-            return [
-                'status' => 200,
-                'body'   => json_encode([
-                    'invoice_id' => 'inv_ce_2001',
-                    'project_id' => self::PROJECT_ID,
-                    'status'     => $currentRemoteStatus,
-                    'is_test'    => false,
-                    'order'      => [
-                        'external_id' => 'ce-inv-2001',
-                        'amount'      => '125.00',
-                        'currency'    => 'EUR',
-                    ],
-                ], JSON_THROW_ON_ERROR),
-            ];
-        };
+            // Admin without valid CSRF rejected with 403 on mutating routes
+            $admin = new PluginPaymos(new ClientexecUserStub(true, 'en'), new ClientexecSettingsStub());
+            $admin
+                ->setDbDriver($db)
+                ->setTransport($transport)
+                ->setKeyProvider(static fn (): string => self::ENC_KEY)
+                ->setClock(static fn (): int => self::NOW);
+
+            $_SESSION = ['sessionHash' => 'good'];
+            self::assertSame(403, $admin->connectStart(['source_url' => 'https://ce.example.com', 'csrf_token' => 'wrong'])['status']);
+
+            // Spoofed expected_csrf_token in request MUST NOT bypass session CSRF (R2)
+            self::assertSame(403, $admin->connectStart([
+                'source_url' => 'https://ce.example.com',
+                'csrf_token' => 'attacker_spoof',
+                'expected_csrf_token' => 'attacker_spoof',
+            ])['status']);
+            $_SESSION = [];
+            self::assertSame(403, $admin->connectStart([
+                'source_url' => 'https://ce.example.com',
+                'csrf_token' => 'attacker_spoof',
+                'expected_csrf_token' => 'attacker_spoof',
+            ])['status']);
+
+            // Admin with valid session CSRF connects, then disconnects cleanly
+            $_SESSION = ['sessionHash' => 'csrf_ok'];
+            $start = $admin->connectStart([
+                'source_url' => 'https://ce.example.com',
+                'csrf_token' => 'csrf_ok',
+            ]);
+            self::assertSame(200, $start['status']);
+            self::assertSame('ADMN-1111', $start['body']['user_code']);
+
+            $poll = $admin->connectPoll([
+                'source_url' => 'https://ce.example.com',
+                'csrf_token' => 'csrf_ok',
+            ]);
+            self::assertSame(200, $poll['status']);
+            self::assertSame('connected', $poll['body']['status']);
+            self::assertTrue($admin->getVariables()['One-Click Connect']['connected']);
+
+            $disc = $admin->connectDisconnect(['csrf_token' => 'csrf_ok']);
+            self::assertSame(200, $disc['status']);
+            self::assertSame([], $admin->getCredentialStore()->loadCredentials());
+        } finally {
+            if ($prevSession === null) {
+                unset($_SESSION);
+            } else {
+                $_SESSION = $prevSession;
+            }
+        }
+    }
+
+    public function testSinglepaymentCrashSafeCreatingReuseProductsAndInvoiceReplacement(): void
+    {
+        $db = new InMemoryDbDriver();
+        $store = new CredentialStore($db, static fn (): string => self::ENC_KEY, static fn (): int => self::NOW);
+        $store->saveCredentials(self::sampleCredentials());
+
+        $transport = new MockTransport([
+            // 1. Initial create fails transiently -> STATUS_CREATING remains saved for crash recovery
+            self::jsonResponse(503, ['detail' => 'Temporary outage', 'code' => 'unavailable']),
+            // 2. Crash recovery replays exact same payload (clientexec_1001_0 + products[])
+            self::jsonResponse(201, [
+                'invoice_id' => 'inv_ce_1001',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+                'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_1001',
+                'order' => ['external_id' => 'clientexec_1001_0', 'amount' => '79.50', 'currency' => 'USD'],
+            ]),
+            // 2b. Post-recovery keepsExistingInvoice() GET -> still open
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ce_1001',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+            ]),
+            // 3. Explicit reuse check GET -> still open, reused without creating a second invoice
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ce_1001',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+            ]),
+            // 4. Amount changed to 99.00 -> InvoiceReplacement::close() calls POST /cancel
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ce_1001',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'cancelled',
+                'is_test' => false,
+            ]),
+            // 5. Replacement invoice minted with renewal_attempt = 1 (clientexec_1001_1)
+            self::jsonResponse(201, [
+                'invoice_id' => 'inv_ce_1001_v2',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'awaiting_client',
+                'is_test' => false,
+                'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_1001_v2',
+                'order' => ['external_id' => 'clientexec_1001_1', 'amount' => '99.00', 'currency' => 'USD'],
+            ]),
+            // 6. Replacement blocked when old invoice is already paid on Paymos
+            self::jsonResponse(409, ['detail' => 'Already paid', 'code' => 'invoice_not_cancellable']),
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ce_1001_v2',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'paid',
+                'is_test' => false,
+            ]),
+        ]);
+
+        $settings = new ClientexecSettingsStub(['plugin_paymos_mode' => 'live']);
+        $plugin = new PluginPaymos(new ClientexecUserStub(true, 'en'), $settings);
+        $plugin
+            ->setDbDriver($db)
+            ->setTransport($transport)
+            ->setKeyProvider(static fn (): string => self::ENC_KEY)
+            ->setClock(static fn (): int => self::NOW);
+
+        $params = [
+            'invoiceNumber' => '1001',
+            'invoiceTotal' => '79.50',
+            'userCurrency' => 'USD',
+            'userID' => 42,
+            'products' => [
+                ['title' => 'Cloud VPS Pro', 'description' => 'Monthly plan', 'quantity' => 1, 'unit_amount' => '79.50'],
+            ],
+        ];
+
+        // 1. Simulated outage leaves STATUS_CREATING intent in SnapshotStore
+        try {
+            $plugin->singlepayment($params);
+            self::fail('Expected ApiException on 503 outage');
+        } catch (\Paymos\Exception\ApiException $e) {
+            self::assertSame(503, $e->statusCode());
+        }
+        $pending = $plugin->getSnapshotStore()->findByExternalOrderId('clientexec_1001_0');
+        self::assertNotNull($pending);
+        self::assertSame(SnapshotStore::STATUS_CREATING, $pending['status']);
+
+        // 2. Retry recovers STATUS_CREATING with identical external_order_id and products[]
+        $html = $plugin->singlepayment($params);
+        self::assertSame('https://checkout.paymos.io/invoice/inv_ce_1001', $plugin->getLastCheckoutUrl());
+        self::assertStringContainsString('https://checkout.paymos.io/invoice/inv_ce_1001', $html);
+
+        $requests = $transport->requests();
+        $sent1 = json_decode($requests[0]['body'], true);
+        $sent2 = json_decode($requests[1]['body'], true);
+        self::assertSame($sent1, $sent2, 'Crash recovery MUST replay byte-identical payload');
+        self::assertSame('clientexec_1001_0', $sent2['external_order_id']);
+        self::assertSame('ce-user-42', $sent2['client_id']);
+        self::assertSame('Cloud VPS Pro', $sent2['products'][0]['title']);
+
+        // 3. Reuses open invoice on identical amount/currency
+        $plugin->singlepayment($params);
+        self::assertTrue($plugin->getLastInvoice()['reused'] ?? false);
+        self::assertSame('inv_ce_1001', $plugin->getLastInvoice()['invoice_id'] ?? null);
+
+        // 4. Amount changes -> closes old invoice via InvoiceReplacement and creates attempt _1
+        $params['invoiceTotal'] = '99.00';
+        $params['products'] = [['title' => 'Cloud VPS Pro + Backup', 'quantity' => 1, 'unit_amount' => '99.00']];
+        $plugin->singlepayment($params);
+        self::assertFalse($plugin->getLastInvoice()['reused'] ?? true);
+        self::assertSame('inv_ce_1001_v2', $plugin->getLastInvoice()['invoice_id'] ?? null);
+        self::assertSame('clientexec_1001_1', $plugin->getLastInvoice()['external_order_id'] ?? null);
+
+        // 5. Attempting to replace an already-paid invoice blocks fail-closed
+        $params['invoiceTotal'] = '120.00';
+        try {
+            $plugin->singlepayment($params);
+            self::fail('Expected InvoiceReplacementBlockedException when previous invoice is paid');
+        } catch (InvoiceReplacementBlockedException $e) {
+            self::assertSame('inv_ce_1001_v2', $e->result()->invoiceId());
+        }
+    }
+
+    public function testAsyncSafeCreditFullAndOverpaymentRefundsViaWebhookAndPanel(): void
+    {
+        $db = new InMemoryDbDriver();
+        $store = new CredentialStore($db, static fn (): string => self::ENC_KEY, static fn (): int => self::NOW);
+        $store->saveCredentials(self::sampleCredentials());
+
+        $snapshots = new SnapshotStore($db, static fn (): int => self::NOW);
+        $snapshots->save([
+            'external_order_id' => 'clientexec_3001_0',
+            'paymos_invoice_id' => 'inv_ce_3001',
+            'platform_ref' => '3001',
+            'amount' => '50.00',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_live_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_3001',
+            'transaction_id' => '0xorig_tx_3001',
+            'status' => 'paid_over',
+        ]);
 
         /** @var array<string, PluginGateway> $gateways */
         $gateways = [];
-        $factory = static function (string $ceInvoiceId) use (&$gateways): PluginGateway {
-            if (!isset($gateways[$ceInvoiceId])) {
-                $gateways[$ceInvoiceId] = new PluginGateway($ceInvoiceId, 'paymos');
+        $gwFactory = static function (string $id) use (&$gateways): PluginGateway {
+            if (!isset($gateways[$id])) {
+                $gateways[$id] = new PluginGateway($id, 'paymos');
             }
-
-            return $gateways[$ceInvoiceId];
+            return $gateways[$id];
         };
 
-        $settings = new ClientexecSettingsStub([
-            'plugin_paymos_API Key'                   => self::API_KEY,
-            'plugin_paymos_API Secret'                => self::API_SECRET,
-            'plugin_paymos_Project ID'                => self::PROJECT_ID,
-            'plugin_paymos_Webhook Secret'            => self::WEBHOOK_SECRET,
-            'plugin_paymos_Webhook Tolerance Seconds' => '300',
-            'plugin_paymos_State Storage Directory'   => $this->tempDir,
-        ]);
-
-        $callback = new PluginPaymosCallback(null, $settings);
-        $callback->setTransport($transport);
-        $callback->setStateStore($store);
-        $callback->setClock(static fn(): int => self::NOW);
-        $callback->setGatewayFactory($factory);
-
-        // 1. invoice.paid -> GET reverse-verification -> paymentAccepted ONCE
-        $paidBody = json_encode([
-            'event_id'    => 'evt_ce_paid_1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_ce_2001',
-                'project_id' => self::PROJECT_ID,
-                'status'     => 'paid',
-                'is_test'    => false,
-                'order'      => ['external_id' => 'ce-inv-2001', 'amount' => '125.00', 'currency' => 'EUR'],
+        $invoicePayload = [
+            'invoice_id' => 'inv_ce_3001',
+            'project_id' => 'prj_live_ce_1',
+            'status' => 'paid_over',
+            'is_test' => false,
+            'order' => ['external_id' => 'clientexec_3001_0', 'amount' => '50.00', 'currency' => 'USD'],
+            'refund_summary' => [
+                'can_refund_full' => true,
+                'can_refund_overpayment' => true,
+                'full_refund_amount' => '50.00',
+                'overpayment_refund_amount' => '5.00',
             ],
-        ], JSON_THROW_ON_ERROR);
-        $paidHeaders = [
-            'Content-Type'        => 'application/json; charset=utf-8',
-            'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $paidBody),
         ];
 
-        $res1 = $callback->processCallback('POST', $paidHeaders, $paidBody);
-        self::assertSame(200, $res1['status']);
-        self::assertSame('processed', $res1['outcome']);
-        self::assertCount(1, $getCalls);
-        self::assertSame('GET https://api.paymos.io/v1/invoices/inv_ce_2001', $getCalls[0]);
-        self::assertCount(1, $gateways['2001']->acceptedPayments);
-        self::assertSame('125.00', $gateways['2001']->acceptedPayments[0]['amount']);
-        self::assertSame('inv_ce_2001', $gateways['2001']->acceptedPayments[0]['transaction_id']);
+        $capturedOverExtId = '';
+        $capturedFullExtId = '';
+        $step = 0;
 
-        // 2. Duplicate event_id -> 200 duplicate_ignored, NO second GET, NO second paymentAccepted
-        $resDup = $callback->processCallback('POST', $paidHeaders, $paidBody);
-        self::assertSame(200, $resDup['status']);
-        self::assertSame('duplicate_ignored', $resDup['outcome']);
-        self::assertCount(1, $getCalls);
-        self::assertCount(1, $gateways['2001']->acceptedPayments);
+        $transport = new class($invoicePayload, $capturedOverExtId, $capturedFullExtId, $step) implements \Paymos\Http\TransportInterface {
+            /** @var array<string, mixed> */
+            private array $invoice;
+            private string $overExtId;
+            private string $fullExtId;
+            public int $step;
+            public bool $fullCompleted = false;
 
-        // 3. Terminal rollback attempt (invoice.expired after paid) -> status remains 'paid'
-        $currentRemoteStatus = 'expired';
-        $expBody = json_encode([
-            'event_id'    => 'evt_ce_exp_after_paid',
-            'event_type'  => 'invoice.expired',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_ce_2001',
-                'project_id' => self::PROJECT_ID,
-                'status'     => 'expired',
-                'is_test'    => false,
-                'order'      => ['external_id' => 'ce-inv-2001', 'amount' => '125.00', 'currency' => 'EUR'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $resRollback = $callback->processCallback(
-            'POST',
-            [
-                'Content-Type'        => 'application/json',
-                'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $expBody),
-            ],
-            $expBody
-        );
-        self::assertSame(200, $resRollback['status']);
-        self::assertSame('terminal_status_preserved', $resRollback['outcome']);
-        self::assertSame('paid', $store->findOrderAttempt('ce-inv-2001')['status'] ?? null);
-        self::assertCount(0, $gateways['2001']->rejectedPayments);
+            /** @param array<string, mixed> $invoice */
+            public function __construct(array $invoice, string &$overExtId, string &$fullExtId, int &$step)
+            {
+                $this->invoice = $invoice;
+                $this->overExtId = '';
+                $this->fullExtId = '';
+                $this->step = 0;
+            }
 
-        // 4. invoice.paid_late -> MUST NOT call GET, MUST NOT call paymentAccepted, adds note only
-        $getCountBeforeLate = count($getCalls);
-        $lateBody = json_encode([
-            'event_id'    => 'evt_ce_paid_late_1',
-            'event_type'  => 'invoice.paid_late',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_ce_2001',
-                'project_id' => self::PROJECT_ID,
-                'is_test'    => false,
-                'order'      => ['external_id' => 'ce-inv-2001', 'amount' => '125.00', 'currency' => 'EUR'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $resLate = $callback->processCallback(
-            'POST',
-            [
-                'Content-Type'        => 'application/json; charset=utf-8',
-                'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $lateBody),
-            ],
-            $lateBody
-        );
-        self::assertSame(200, $resLate['status']);
-        self::assertSame('paid_late_noted', $resLate['outcome']);
-        self::assertSame($getCountBeforeLate, count($getCalls), 'invoice.paid_late must NEVER invoke GET reverse-verification');
-        self::assertCount(1, $gateways['2001']->acceptedPayments);
-        self::assertGreaterThan(0, count($gateways['2001']->notes));
-
-        // 5. Sandbox webhook against LIVE Clientexec callback -> 200 manual_review, NO paymentAccepted
-        $store->saveOrderAttempt('ce-inv-2002', [
-            'order_id'   => '2002',
-            'invoice_id' => 'inv_ce_2002',
-            'is_test'    => false,
-            'project_id' => self::PROJECT_ID,
-            'amount'     => '40.00',
-            'currency'   => 'USD',
-            'status'     => 'awaiting_client',
-        ]);
-        $sandboxBody = json_encode([
-            'event_id'    => 'evt_ce_sandbox_on_live',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_ce_2002',
-                'project_id' => self::PROJECT_ID,
-                'status'     => 'paid',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'ce-inv-2002', 'amount' => '40.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $resCross = $callback->processCallback(
-            'POST',
-            [
-                'Content-Type'        => 'application/json; charset=utf-8',
-                'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $sandboxBody),
-            ],
-            $sandboxBody
-        );
-        self::assertSame(200, $resCross['status']);
-        self::assertSame('manual_review', $resCross['outcome']);
-        self::assertCount(0, $gateways['2002']->acceptedPayments);
-        self::assertGreaterThan(0, count($gateways['2002']->notes));
-
-        // 6. callback.php entrypoint wrapper + explicit http_response_code presence
-        $wrapped = paymos_clientexec_handle_callback($callback, 'GET', [], '', false);
-        self::assertSame(405, $wrapped['status']);
-        $callbackSource = file_get_contents(dirname(__DIR__) . '/plugins/gateways/paymos/callback.php');
-        self::assertIsString($callbackSource);
-        self::assertStringContainsString('http_response_code(', $callbackSource);
-    }
-
-    public function testProcessCallbackEmitsExactHttpStatusAndCallbackPhpDispatchesMutuallyExclusively(): void
-    {
-        $store = new FileStateStore($this->tempDir);
-        $settings = new ClientexecSettingsStub([
-            'plugin_paymos_API Key'                   => self::API_KEY,
-            'plugin_paymos_API Secret'                => self::API_SECRET,
-            'plugin_paymos_Project ID'                => self::PROJECT_ID,
-            'plugin_paymos_Webhook Secret'            => self::WEBHOOK_SECRET,
-            'plugin_paymos_Webhook Tolerance Seconds' => '300',
-            'plugin_paymos_State Storage Directory'   => $this->tempDir,
-        ]);
-
-        // 1. PluginPaymosCallback::processCallback() emits exact status/headers/body via emitter (e.g. 401, 405, 415)
-        $emitted = [];
-        $callback = new PluginPaymosCallback(null, $settings);
-        $callback->setStateStore($store);
-        $callback->setClock(static fn(): int => self::NOW);
-        $callback->setResponseEmitter(static function (array $resp) use (&$emitted): void {
-            $emitted[] = $resp;
-        });
-
-        $r401 = $callback->processCallback('POST', ['Content-Type' => 'application/json'], '{}');
-        $r405 = $callback->processCallback('GET', ['Content-Type' => 'application/json'], '');
-        $r415 = $callback->processCallback('POST', ['Content-Type' => 'text/plain'], '{}');
-
-        self::assertSame(401, $r401['status']);
-        self::assertSame(405, $r405['status']);
-        self::assertSame(415, $r415['status']);
-        self::assertCount(3, $emitted);
-        self::assertSame(401, $emitted[0]['status']);
-        self::assertSame(Constants::PROBLEM_CONTENT_TYPE, $emitted[0]['headers']['Content-Type']);
-        self::assertSame(405, $emitted[1]['status']);
-        self::assertSame('POST', $emitted[1]['headers']['Allow']);
-        self::assertSame(415, $emitted[2]['status']);
-
-        // 2. Direct PHP emission path (explicit $emitResponse = true without custom emitter) sets http_response_code & echoes body
-        $directCb = new PluginPaymosCallback(null, $settings);
-        $directCb->setStateStore($store);
-        $directCb->setClock(static fn(): int => self::NOW);
-        ob_start();
-        try {
-            $directResp = $directCb->processCallback('POST', ['Content-Type' => 'application/json'], '{}', true);
-            $echoed = (string) ob_get_clean();
-        } catch (\Throwable $e) {
-            ob_end_clean();
-            throw $e;
-        }
-        self::assertSame(401, $directResp['status']);
-        self::assertSame(401, http_response_code());
-        self::assertSame($directResp['body'], $echoed);
-
-        // 3. callback.php entrypoint is strictly mutually exclusive: front.php present -> NEVER invokes standalone fallback
-        $fakeFront = $this->tempDir . DIRECTORY_SEPARATOR . 'front.php';
-        file_put_contents($fakeFront, "<?php\n");
-        $frontCalls = 0;
-        $standaloneCalls = 0;
-
-        $savedGet = $_GET;
-        try {
-            $branchWhenPresent = paymos_clientexec_dispatch_entrypoint(
-                $fakeFront,
-                static function (string $path) use (&$frontCalls): void {
-                    $frontCalls++;
-                },
-                static function () use (&$standaloneCalls): void {
-                    $standaloneCalls++;
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                $this->step++;
+                if ($method === 'GET' && str_ends_with($url, '/v1/invoices/inv_ce_3001')) {
+                    return new HttpResponse(200, (string) json_encode($this->invoice), ['Content-Type' => 'application/json']);
                 }
-            );
-            self::assertSame('front', $branchWhenPresent);
-            self::assertSame(1, $frontCalls);
-            self::assertSame(0, $standaloneCalls, 'When library/front.php exists, standalone fallback MUST NOT execute');
-            self::assertSame('billing', $_GET['fuse'] ?? null);
-            self::assertSame('gatewaycallback', $_GET['action'] ?? null);
-            self::assertSame('paymos', $_GET['plugin'] ?? null);
-
-            // 4. When library/front.php does not exist -> invokes standalone fallback exactly once
-            $frontCalls = 0;
-            $standaloneCalls = 0;
-            $branchWhenAbsent = paymos_clientexec_dispatch_entrypoint(
-                $this->tempDir . DIRECTORY_SEPARATOR . 'missing-front.php',
-                static function () use (&$frontCalls): void {
-                    $frontCalls++;
-                },
-                static function () use (&$standaloneCalls): void {
-                    $standaloneCalls++;
+                if ($method === 'POST' && str_ends_with($url, '/v1/refunds')) {
+                    $req = json_decode((string) $body, true);
+                    if (($req['mode'] ?? '') === 'overpayment') {
+                        $this->overExtId = (string) $req['external_order_id'];
+                        return new HttpResponse(201, (string) json_encode([
+                            'withdrawal_id' => 'wdr_over_3001',
+                            'invoice_id' => 'inv_ce_3001',
+                            'project_id' => 'prj_live_ce_1',
+                            'mode' => 'overpayment',
+                            'external_order_id' => $this->overExtId,
+                            'status' => 'completed',
+                            'amount' => '5.00',
+                            'currency' => 'USDT',
+                            'network' => 'TRC20',
+                            'first_sender' => 'TSender3001',
+                            'is_test' => false,
+                        ]), ['Content-Type' => 'application/json']);
+                    }
+                    $this->fullExtId = (string) $req['external_order_id'];
+                    return new HttpResponse(201, (string) json_encode([
+                        'withdrawal_id' => 'wdr_full_3001',
+                        'invoice_id' => 'inv_ce_3001',
+                        'project_id' => 'prj_live_ce_1',
+                        'mode' => 'full',
+                        'external_order_id' => $this->fullExtId,
+                        'status' => 'signed',
+                        'amount' => '50.00',
+                        'currency' => 'USDT',
+                        'network' => 'TRC20',
+                        'first_sender' => 'TSender3001',
+                        'is_test' => false,
+                    ]), ['Content-Type' => 'application/json']);
                 }
-            );
-            self::assertSame('standalone', $branchWhenAbsent);
-            self::assertSame(0, $frontCalls);
-            self::assertSame(1, $standaloneCalls);
-        } finally {
-            $_GET = $savedGet;
-        }
-    }
+                if ($method === 'GET' && str_ends_with($url, '/v1/refunds/wdr_over_3001')) {
+                    return new HttpResponse(200, (string) json_encode([
+                        'withdrawal_id' => 'wdr_over_3001',
+                        'invoice_id' => 'inv_ce_3001',
+                        'project_id' => 'prj_live_ce_1',
+                        'mode' => 'overpayment',
+                        'external_order_id' => $this->overExtId,
+                        'status' => 'completed',
+                        'amount' => '5.00',
+                        'currency' => 'USDT',
+                        'network' => 'TRC20',
+                        'first_sender' => 'TSender3001',
+                        'is_test' => false,
+                    ]), ['Content-Type' => 'application/json']);
+                }
+                if ($method === 'GET' && str_ends_with($url, '/v1/refunds/wdr_full_3001')) {
+                    return new HttpResponse(200, (string) json_encode([
+                        'withdrawal_id' => 'wdr_full_3001',
+                        'invoice_id' => 'inv_ce_3001',
+                        'project_id' => 'prj_live_ce_1',
+                        'mode' => 'full',
+                        'external_order_id' => $this->fullExtId,
+                        'status' => $this->fullCompleted ? 'completed' : 'signed',
+                        'amount' => '50.00',
+                        'currency' => 'USDT',
+                        'network' => 'TRC20',
+                        'first_sender' => 'TSender3001',
+                        'is_test' => false,
+                    ]), ['Content-Type' => 'application/json']);
+                }
 
-    public function testCreditPostsFullAndOverpaymentRefunds(): void
-    {
-        $store = new FileStateStore($this->tempDir);
-        $store->saveOrderAttempt('ce-inv-3001', [
-            'order_id'   => '3001',
-            'invoice_id' => 'inv_ce_3001',
-            'is_test'    => false,
-            'project_id' => self::PROJECT_ID,
-            'amount'     => '50.00',
-            'currency'   => 'USD',
-            'status'     => 'paid_over',
-        ]);
-
-        $sentRefunds = [];
-        $transport = static function (string $method, string $url, array $headers, string $body) use (&$sentRefunds): array {
-            $decoded = json_decode($body, true, 16, JSON_THROW_ON_ERROR);
-            $sentRefunds[] = ['method' => $method, 'url' => $url, 'payload' => $decoded];
-
-            return [
-                'status' => 201,
-                'body'   => json_encode([
-                    'withdrawal_id' => 'wdr_ref_' . $decoded['mode'],
-                    'invoice_id'    => $decoded['invoice_id'],
-                    'mode'          => $decoded['mode'],
-                    'amount'        => $decoded['mode'] === 'full' ? '50.00' : '5.00',
-                    'currency'      => 'USDT',
-                    'network'       => 'TRC20',
-                    'status'        => 'created',
-                    'type'          => 'refund',
-                    'project_id'    => self::PROJECT_ID,
-                ], JSON_THROW_ON_ERROR),
-            ];
+                return new HttpResponse(404, '{"error":"not_found"}', ['Content-Type' => 'application/json']);
+            }
         };
 
-        $plugin = new PluginPaymos(null, new ClientexecSettingsStub());
-        $plugin->setTransport($transport);
-        $plugin->setStateStore($store);
-        $plugin->setClock(static fn(): int => self::NOW);
+        $settings = new ClientexecSettingsStub(['plugin_paymos_mode' => 'live']);
+        $plugin = new PluginPaymos(new ClientexecUserStub(true, 'en'), $settings);
+        $plugin
+            ->setDbDriver($db)
+            ->setTransport($transport)
+            ->setKeyProvider(static fn (): string => self::ENC_KEY)
+            ->setClock(static fn (): int => self::NOW)
+            ->setGatewayFactory($gwFactory);
 
-        // Full refund resolved automatically from FileStateStore
-        $fullResult = $plugin->credit([
-            'plugin_paymos_API Key'    => self::API_KEY,
-            'plugin_paymos_API Secret' => self::API_SECRET,
-            'plugin_paymos_Project ID' => self::PROJECT_ID,
-            'invoiceNumber'            => '3001',
-            'refundMode'               => 'full',
+        // 1. Unmanaged fields rejected BEFORE any API call
+        try {
+            $plugin->credit([
+                'invoiceNumber' => '3001',
+                'refundMode' => 'full',
+                'address' => 'TAttackerAddress',
+            ]);
+            self::fail('Expected unmanaged address field to be rejected');
+        } catch (\RuntimeException $e) {
+            self::assertSame('refund_managed_input_only', $e->getMessage());
+            self::assertSame(0, $transport->step);
+        }
+
+        // 2. Partial refund rejected for full mode
+        try {
+            $plugin->credit([
+                'invoiceNumber' => '3001',
+                'refundMode' => 'full',
+                'amount' => '10.00',
+            ]);
+            self::fail('Expected partial refund amount to be rejected');
+        } catch (\RuntimeException $e) {
+            self::assertSame('refund_partial_or_changed_payment', $e->getMessage());
+        }
+
+        // 3. Overpayment refund completes: adds note ONLY, does NOT call PaymentRefunded()
+        $overRes = $plugin->credit([
+            'invoiceNumber' => '3001',
+            'refundMode' => 'overpayment',
         ]);
-        self::assertSame('wdr_ref_full', $fullResult['TRANSACTIONID']);
-        self::assertSame('full', $fullResult['MODE']);
-        self::assertSame('50.00', $fullResult['AMOUNT']);
+        self::assertSame('completed', $overRes['STATUS']);
+        self::assertSame('wdr_over_3001', $overRes['TRANSACTIONID']);
+        self::assertCount(0, $gateways['3001']->refundedPayments);
+        self::assertCount(1, $gateways['3001']->notes);
 
-        // Overpayment refund
-        $overResult = $plugin->credit([
-            'plugin_paymos_API Key'    => self::API_KEY,
-            'plugin_paymos_API Secret' => self::API_SECRET,
-            'plugin_paymos_Project ID' => self::PROJECT_ID,
-            'invoiceNumber'            => '3001',
-            'refundMode'               => 'overpayment',
+        // 4. Full refund starts in processing: credit() MUST NOT return settled array or call PaymentRefunded()
+        try {
+            $plugin->credit([
+                'invoiceNumber' => '3001',
+                'refundMode' => 'full',
+            ]);
+            self::fail('Pending full refund MUST throw in-progress exception and never prematurely debit Clientexec');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('in progress', strtolower($e->getMessage()));
+        }
+        self::assertCount(0, $gateways['3001']->refundedPayments, 'Zero premature PaymentRefunded while processing');
+
+        // 5. Read-only refundPanel uses RefundCopy and shows the in-progress intent
+        $panel = $plugin->refundPanel('3001', ['locale' => 'ru']);
+        self::assertSame(200, $panel['status']);
+        self::assertCount(2, $panel['body']['intents']);
+        self::assertArrayHasKey('full_action', $panel['body']['refund_copy']);
+        self::assertSame('Возвраты Paymos', $panel['body']['labels']['refund_panel_title']);
+
+        // 6. Signed withdrawal.completed webhook triggers RefundCoordinator fresh GET -> PaymentRefunded ONCE
+        $transport->fullCompleted = true;
+        $callback = new PluginPaymosCallback(null, $settings);
+        $callback
+            ->setDbDriver($db)
+            ->setTransport($transport)
+            ->setKeyProvider(static fn (): string => self::ENC_KEY)
+            ->setClock(static fn (): int => self::NOW)
+            ->setGatewayFactory($gwFactory);
+
+        $wdrBody = (string) json_encode([
+            'event_id' => 'evt_wdr_done_3001',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => [
+                'type' => 'refund',
+                'withdrawal_id' => 'wdr_full_3001',
+                'invoice_id' => 'inv_ce_3001',
+                'project_id' => 'prj_live_ce_1',
+                'mode' => 'full',
+                'status' => 'completed',
+                'is_test' => false,
+            ],
         ]);
-        self::assertSame('wdr_ref_overpayment', $overResult['TRANSACTIONID']);
-        self::assertSame('overpayment', $overResult['MODE']);
+        $cbResp = $callback->processCallback(
+            'POST',
+            ['X-Webhook-Signature' => self::sign(self::LIVE_WHSEC, self::NOW, $wdrBody)],
+            $wdrBody
+        );
+        self::assertSame(200, $cbResp['status']);
+        self::assertCount(1, $gateways['3001']->refundedPayments);
+        self::assertTrue(\Paymos\Plugin\AmountGuard::amountsEqual('50.00', $gateways['3001']->refundedPayments[0]['amount']));
+        self::assertSame('wdr_full_3001', $gateways['3001']->refundedPayments[0]['transaction_id']);
 
-        self::assertCount(2, $sentRefunds);
-        foreach ($sentRefunds as $req) {
-            self::assertSame('POST', $req['method']);
-            self::assertSame('https://api.paymos.io/v1/refunds', $req['url']);
-            self::assertSame(['invoice_id', 'mode', 'external_order_id'], array_keys($req['payload']));
+        // 7. Re-running refundCheck is idempotent: still exactly 1 PaymentRefunded
+        $intents = $plugin->getRefundIntentStore()->forPayment('3001');
+        $fullIntentId = '';
+        foreach ($intents as $it) {
+            if ($it->mode() === RefundStates::FULL) {
+                $fullIntentId = $it->operationId();
+            }
+        }
+        $prevSession = $_SESSION ?? null;
+        try {
+            $_SESSION = ['sessionHash' => 'tok'];
+            $checkResp = $plugin->refundCheck([
+                'operation_id' => $fullIntentId,
+                'csrf_token' => 'tok',
+            ]);
+            self::assertSame(200, $checkResp['status']);
+            self::assertCount(1, $gateways['3001']->refundedPayments);
+
+            // 7b. Direct admin refundSubmit() with mode='full' MUST NOT collide with gateway mode='live' (R3)
+            $snapshots->save([
+                'external_order_id' => 'clientexec_3002_0',
+                'paymos_invoice_id' => 'inv_ce_3002',
+                'platform_ref' => '3002',
+                'amount' => '25.00',
+                'currency' => 'USD',
+                'environment' => 'live',
+                'project_id' => 'prj_live_ce_1',
+                'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_3002',
+                'status' => 'paid',
+                'transaction_id' => 'tx_ce_3002',
+            ]);
+            $submitTransport = new class () implements \Paymos\Http\TransportInterface {
+                private string $extId = '';
+
+                public function request($method, $url, array $headers, $body, $timeoutSeconds)
+                {
+                    if ($method === 'GET' && str_ends_with($url, '/v1/invoices/inv_ce_3002')) {
+                        return new HttpResponse(200, (string) json_encode([
+                            'invoice_id' => 'inv_ce_3002',
+                            'project_id' => 'prj_live_ce_1',
+                            'status' => 'paid',
+                            'is_test' => false,
+                            'order' => ['external_id' => 'clientexec_3002_0', 'amount' => '25.00', 'currency' => 'USD'],
+                            'refund_summary' => [
+                                'can_refund_full' => true,
+                                'can_refund_overpayment' => false,
+                                'full_refund_amount' => '25.00',
+                            ],
+                        ]), ['Content-Type' => 'application/json']);
+                    }
+                    if ($method === 'POST' && str_ends_with($url, '/v1/refunds')) {
+                        $req = json_decode((string) $body, true);
+                        $this->extId = (string) ($req['external_order_id'] ?? '');
+                        return new HttpResponse(201, (string) json_encode([
+                            'withdrawal_id' => 'wdr_submit_3002',
+                            'invoice_id' => 'inv_ce_3002',
+                            'project_id' => 'prj_live_ce_1',
+                            'mode' => 'full',
+                            'external_order_id' => $this->extId,
+                            'status' => 'signed',
+                            'amount' => '25.00',
+                            'currency' => 'USDT',
+                            'network' => 'TRC20',
+                            'first_sender' => 'TSender3002',
+                            'is_test' => false,
+                        ]), ['Content-Type' => 'application/json']);
+                    }
+                    if ($method === 'GET' && str_ends_with($url, '/v1/refunds/wdr_submit_3002')) {
+                        return new HttpResponse(200, (string) json_encode([
+                            'withdrawal_id' => 'wdr_submit_3002',
+                            'invoice_id' => 'inv_ce_3002',
+                            'project_id' => 'prj_live_ce_1',
+                            'mode' => 'full',
+                            'external_order_id' => $this->extId,
+                            'status' => 'signed',
+                            'amount' => '25.00',
+                            'currency' => 'USDT',
+                            'network' => 'TRC20',
+                            'first_sender' => 'TSender3002',
+                            'is_test' => false,
+                        ]), ['Content-Type' => 'application/json']);
+                    }
+
+                    return new HttpResponse(404, '{"error":"not_found"}', ['Content-Type' => 'application/json']);
+                }
+            };
+            $plugin->setTransport($submitTransport);
+            $submitResp = $plugin->refundSubmit([
+                'invoice_id' => '3002',
+                'mode' => RefundStates::FULL,
+                'request_token' => RefundIntentStore::uuid(),
+                'csrf_token' => 'tok',
+            ]);
+            self::assertSame(200, $submitResp['status'], 'refundSubmit must succeed with mode=full on live gateway (R3)');
+            self::assertSame('wdr_submit_3002', $submitResp['body']['withdrawal_id']);
+        } finally {
+            if ($prevSession === null) {
+                unset($_SESSION);
+            } else {
+                $_SESSION = $prevSession;
+            }
+        }
+
+        // 8. credit() inside an active transaction refuses without calling Paymos
+        $db->beginTransaction();
+        try {
+            $plugin->credit(['invoiceNumber' => '3001', 'refundMode' => 'full']);
+            self::fail('Expected credit() inside transaction to refuse');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('Nothing was sent to Paymos', $e->getMessage());
+        } finally {
+            $db->rollBack();
         }
     }
 
-    public function testBuildZipIsDeterministicVersionAgnosticAndExcludesNonRuntimeFiles(): void
+    public function testReconcilerThrottleAndContract2bExternalRefundFourIsolationConditions(): void
     {
-        $pluginRoot = dirname(__DIR__);
-        require_once $pluginRoot . DIRECTORY_SEPARATOR . 'scripts' . DIRECTORY_SEPARATOR . 'build-zip.php';
+        $db = new InMemoryDbDriver();
+        $now = self::NOW;
+        $clock = static function () use (&$now): int {
+            return $now;
+        };
 
-        $zip1 = $this->tempDir . DIRECTORY_SEPARATOR . 'build-a.zip';
-        $zip2 = $this->tempDir . DIRECTORY_SEPARATOR . 'build-b.zip';
+        $store = new CredentialStore($db, static fn (): string => self::ENC_KEY, $clock);
+        $store->saveCredentials(self::sampleCredentials());
 
-        $res1 = \Paymos\Clientexec\Build\buildReleaseArchive($pluginRoot, $zip1);
-        $res2 = \Paymos\Clientexec\Build\buildReleaseArchive($pluginRoot, $zip2);
+        $snapshots = new SnapshotStore($db, $clock);
+        // Unpaid live invoice for Reconciler sweep
+        $snapshots->save([
+            'external_order_id' => 'clientexec_4001_0',
+            'paymos_invoice_id' => 'inv_ce_4001',
+            'platform_ref' => '4001',
+            'amount' => '60.00',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_live_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ce_4001',
+            'status' => 'confirming',
+            'created_at' => $now - 120,
+        ]);
 
-        self::assertSame(Constants::PLUGIN_VERSION, $res1['version']);
-        self::assertSame($res1['sha256'], $res2['sha256'], 'Deterministic PKZIP build must produce identical SHA-256');
-        self::assertTrue(is_file($zip1));
+        /** @var array<string, PluginGateway> $gateways */
+        $gateways = [];
+        $gwFactory = static function (string $id) use (&$gateways): PluginGateway {
+            if (!isset($gateways[$id])) {
+                $gateways[$id] = new PluginGateway($id, 'paymos');
+            }
+            return $gateways[$id];
+        };
 
-        // Verify pure-PHP PKZIP central directory entries without requiring ext-zip
-        $entries = self::readZipEntryNames($zip1);
-        self::assertContains('plugins/gateways/paymos/PluginPaymos.php', $entries);
-        self::assertContains('plugins/gateways/paymos/PluginPaymosCallback.php', $entries);
-        self::assertContains('plugins/gateways/paymos/callback.php', $entries);
-        self::assertContains('plugins/gateways/paymos/src/Constants.php', $entries);
-        self::assertContains('plugins/gateways/paymos/src/WebhookProcessor.php', $entries);
-        self::assertContains('plugins/gateways/paymos/LICENSE', $entries);
+        $transport = new MockTransport([
+            // Reconciler GET /v1/invoices/inv_ce_4001 -> paid
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ce_4001',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'clientexec_4001_0', 'amount' => '60.00', 'currency' => 'USD'],
+                'payment' => ['transfers' => [['status' => 'confirmed', 'tx_hash' => '0xrec4001']]],
+            ]),
+            // RefundDiscovery sandbox empty
+            self::jsonResponse(200, ['items' => [], 'next_cursor' => null]),
+            // RefundDiscovery live empty
+            self::jsonResponse(200, ['items' => [], 'next_cursor' => null]),
+            // Second run (throttled for invoices, runs discovery)
+            self::jsonResponse(200, ['items' => [], 'next_cursor' => null]),
+            self::jsonResponse(200, ['items' => [], 'next_cursor' => null]),
+        ]);
 
-        foreach ($entries as $entry) {
-            self::assertFalse(
-                preg_match('#(^|/)(tests|vendor|\.github|scripts|dist)(/|$)|(^|/)(composer\.json|phpunit\.xml\.dist|\.gitignore)$#', $entry) === 1,
-                "Non-runtime path leaked into ZIP: {$entry}"
-            );
+        $settings = new ClientexecSettingsStub(['plugin_paymos_mode' => 'live']);
+        $plugin = new PluginPaymos(new ClientexecUserStub(true, 'en'), $settings);
+        $plugin
+            ->setDbDriver($db)
+            ->setTransport($transport)
+            ->setKeyProvider(static fn (): string => self::ENC_KEY)
+            ->setClock($clock)
+            ->setGatewayFactory($gwFactory);
+
+        $res1 = $plugin->runScheduledReconciliation(false);
+        self::assertSame(1, $res1['invoices']);
+        self::assertCount(1, $gateways['4001']->acceptedPayments);
+        self::assertSame('0xrec4001', $gateways['4001']->acceptedPayments[0]['transaction_id']);
+
+        // Immediate second run is throttled (< 600s - 30s)
+        $now += 100;
+        $res2 = $plugin->runScheduledReconciliation(false);
+        self::assertSame(0, $res2['invoices']);
+
+        // --- Contract 2b: 4 Mandatory External Full Refund Cross-Environment Isolation Conditions ---
+        $configLive = Config::forWebhook(['mode' => 'live'], self::sampleCredentials());
+
+        // Seed invoice 5001 paid in SANDBOX (Condition 1 fail: active mode is LIVE)
+        $snapshots->save([
+            'external_order_id' => 'clientexec_5001_0',
+            'paymos_invoice_id' => 'inv_ext_sbx_5001',
+            'platform_ref' => '5001',
+            'amount' => '25.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_test_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ext_sbx_5001',
+            'transaction_id' => '0xsbx5001',
+            'status' => 'paid',
+        ]);
+        $c1Transport = new MockTransport([
+            self::jsonResponse(200, [
+                'withdrawal_id' => 'wdr_ext_c1',
+                'invoice_id' => 'inv_ext_sbx_5001',
+                'project_id' => 'prj_test_ce_1',
+                'mode' => 'full',
+                'external_order_id' => 'dash_ref_c1',
+                'status' => 'completed',
+                'amount' => '25.00',
+                'currency' => 'USDT',
+                'network' => 'TRC20',
+                'first_sender' => 'TSender5001',
+                'is_test' => true,
+            ]),
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ext_sbx_5001',
+                'project_id' => 'prj_test_ce_1',
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => ['external_id' => 'clientexec_5001_0', 'amount' => '25.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $adapterC1 = new RefundAdapter(
+            $configLive,
+            $store,
+            $snapshots,
+            new RefundIntentStore($db, $store, $clock),
+            static fn (string $env, Config $cfg): \Paymos\Client => new \Paymos\Client($cfg->clientConfig($env), $c1Transport, $clock),
+            null,
+            static function (): void {},
+            $clock,
+            null,
+            $gwFactory
+        );
+        self::assertTrue($adapterC1->observeExternal([
+            'withdrawal_id' => 'wdr_ext_c1',
+            'invoice_id' => 'inv_ext_sbx_5001',
+            'project_id' => 'prj_test_ce_1',
+            'mode' => 'full',
+            'external_order_id' => 'dash_ref_c1',
+            'is_test' => true,
+        ], 'sandbox'));
+        self::assertFalse(isset($gateways['5001']), 'Condition 1: sandbox external refund MUST NOT project when active mode is live');
+
+        // Condition 3 fail: invoice 5002 has BOTH a live paid snapshot AND a sandbox paid snapshot
+        $snapshots->save([
+            'external_order_id' => 'clientexec_5002_0',
+            'paymos_invoice_id' => 'inv_ext_live_5002',
+            'platform_ref' => '5002',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_live_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ext_live_5002',
+            'transaction_id' => '0xlive5002',
+            'status' => 'paid',
+        ]);
+        $snapshots->save([
+            'external_order_id' => 'clientexec_5002_1',
+            'paymos_invoice_id' => 'inv_ext_sbx_5002',
+            'platform_ref' => '5002',
+            'amount' => '30.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_test_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ext_sbx_5002',
+            'transaction_id' => '0xsbx5002',
+            'status' => 'paid',
+        ]);
+        $c3Transport = new MockTransport([
+            self::jsonResponse(200, [
+                'withdrawal_id' => 'wdr_ext_c3',
+                'invoice_id' => 'inv_ext_live_5002',
+                'project_id' => 'prj_live_ce_1',
+                'mode' => 'full',
+                'external_order_id' => 'dash_ref_c3',
+                'status' => 'completed',
+                'amount' => '30.00',
+                'currency' => 'USDT',
+                'network' => 'TRC20',
+                'first_sender' => 'TSender5002',
+                'is_test' => false,
+            ]),
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ext_live_5002',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'clientexec_5002_0', 'amount' => '30.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $adapterC3 = new RefundAdapter(
+            $configLive,
+            $store,
+            $snapshots,
+            new RefundIntentStore($db, $store, $clock),
+            static fn (string $env, Config $cfg): \Paymos\Client => new \Paymos\Client($cfg->clientConfig($env), $c3Transport, $clock),
+            null,
+            static function (): void {},
+            $clock,
+            null,
+            $gwFactory
+        );
+        self::assertTrue($adapterC3->observeExternal([
+            'withdrawal_id' => 'wdr_ext_c3',
+            'invoice_id' => 'inv_ext_live_5002',
+            'project_id' => 'prj_live_ce_1',
+            'mode' => 'full',
+            'external_order_id' => 'dash_ref_c3',
+            'is_test' => false,
+        ], 'live'));
+        self::assertFalse(isset($gateways['5002']), 'Condition 3: opposite-env paid snapshot MUST block external full refund projection');
+
+        // Condition 4 fail: native transaction mismatch (different transaction_id)
+        $snapshots->save([
+            'external_order_id' => 'clientexec_5003_0',
+            'paymos_invoice_id' => 'inv_ext_live_5003',
+            'platform_ref' => '5003',
+            'amount' => '45.00',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => 'prj_live_ce_1',
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ext_live_5003',
+            'transaction_id' => '0xlive5003',
+            'status' => 'paid',
+        ]);
+        $c4Transport = new MockTransport([
+            self::jsonResponse(200, [
+                'withdrawal_id' => 'wdr_ext_c4',
+                'invoice_id' => 'inv_ext_live_5003',
+                'project_id' => 'prj_live_ce_1',
+                'mode' => 'full',
+                'external_order_id' => 'dash_ref_c4',
+                'status' => 'completed',
+                'amount' => '45.00',
+                'currency' => 'USDT',
+                'network' => 'TRC20',
+                'first_sender' => 'TSender5003',
+                'is_test' => false,
+            ]),
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ext_live_5003',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'clientexec_5003_0', 'amount' => '45.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $c4Refunds = 0;
+        $adapterC4 = new RefundAdapter(
+            $configLive,
+            $store,
+            $snapshots,
+            new RefundIntentStore($db, $store, $clock),
+            static fn (string $env, Config $cfg): \Paymos\Client => new \Paymos\Client($cfg->clientConfig($env), $c4Transport, $clock),
+            static function (string $cmd, array $input) use ($snapshots, &$c4Refunds): array {
+                if ($cmd === 'snapshot') {
+                    return [
+                        'invoice' => ['id' => '5003', 'status' => 'paid', 'amount' => '45.00', 'currency' => 'USD'],
+                        'mapping' => $snapshots->findByExternalOrderId('clientexec_5003_0'),
+                        'transaction' => ['invoice_id' => '5003', 'transaction_id' => '0xDIFFERENT_TX', 'amount' => '45.00', 'currency' => 'USD'],
+                        'transaction_refunded' => false,
+                    ];
+                }
+                if ($cmd === 'refundLocally') {
+                    $c4Refunds++;
+                }
+                return ['ok' => true];
+            },
+            static function (): void {},
+            $clock
+        );
+        self::assertTrue($adapterC4->observeExternal([
+            'withdrawal_id' => 'wdr_ext_c4',
+            'invoice_id' => 'inv_ext_live_5003',
+            'project_id' => 'prj_live_ce_1',
+            'mode' => 'full',
+            'external_order_id' => 'dash_ref_c4',
+            'is_test' => false,
+        ], 'live'));
+        self::assertSame(0, $c4Refunds, 'Condition 4: mismatched native transaction MUST block projection');
+
+        // All 4 conditions pass via RefundDiscovery::page() -> projects PaymentRefunded ONCE
+        $discoveryTransport = new MockTransport([
+            self::jsonResponse(200, [
+                'items' => [[
+                    'withdrawal_id' => 'wdr_ext_ok_5003',
+                    'invoice_id' => 'inv_ext_live_5003',
+                    'project_id' => 'prj_live_ce_1',
+                    'mode' => 'full',
+                    'external_order_id' => 'dash_ref_ok_5003',
+                    'is_test' => false,
+                ]],
+                'next_cursor' => null,
+            ]),
+            self::jsonResponse(200, [
+                'withdrawal_id' => 'wdr_ext_ok_5003',
+                'invoice_id' => 'inv_ext_live_5003',
+                'project_id' => 'prj_live_ce_1',
+                'mode' => 'full',
+                'external_order_id' => 'dash_ref_ok_5003',
+                'status' => 'completed',
+                'amount' => '45.00',
+                'currency' => 'USDT',
+                'network' => 'TRC20',
+                'first_sender' => 'TSender5003',
+                'is_test' => false,
+            ]),
+            self::jsonResponse(200, [
+                'invoice_id' => 'inv_ext_live_5003',
+                'project_id' => 'prj_live_ce_1',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'clientexec_5003_0', 'amount' => '45.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $adapterOk = new RefundAdapter(
+            $configLive,
+            $store,
+            $snapshots,
+            new RefundIntentStore($db, $store, $clock),
+            static fn (string $env, Config $cfg): \Paymos\Client => new \Paymos\Client($cfg->clientConfig($env), $discoveryTransport, $clock),
+            null,
+            static function (): void {},
+            $clock,
+            null,
+            $gwFactory
+        );
+        self::assertSame(1, $adapterOk->discoverExternal('live'));
+        self::assertCount(1, $gateways['5003']->refundedPayments);
+        self::assertSame('wdr_ext_ok_5003', $gateways['5003']->refundedPayments[0]['transaction_id']);
+
+        // RefundIntentStore::defer() respects MAX_READ_RETRIES and escalates >24h
+        $refundStore = new RefundIntentStore($db, $store, $clock);
+        $opId = RefundIntentStore::uuid();
+        $refundStore->withPaymentLock('6001', function () use ($refundStore, $opId, $now): void {
+            $intent = new \Paymos\Plugin\RefundIntent([
+                'operation_id' => $opId,
+                'request_token' => RefundIntentStore::uuid(),
+                'installation_id' => $refundStore->installationId(),
+                'platform' => 'clientexec',
+                'native_payment_key' => '6001',
+                'invoice_id' => 'inv_6001',
+                'project_id' => 'prj_live_ce_1',
+                'environment' => 'live',
+                'mode' => RefundStates::OVERPAYMENT,
+                'full_draft' => null,
+            ]);
+            $refundStore->createIntent($intent);
+            $refundStore->recordReadCandidate($opId, 'wdr_cand_6001', RefundCoordinator::MAX_READ_RETRIES - 1);
+            $refundStore->recordState($opId, RefundStates::REVIEW, RefundStates::PROJECTION_NONE, 'refund_read_unavailable');
+            $refundStore->defer($opId, $now + 10);
+            self::assertSame(RefundStates::PROJECTION_NONE, $refundStore->getIntent($opId)->projectionState());
+
+            // >24h escalates to NATIVE_REVIEW / refund_unresolved_over_24h
+            $refundStore->defer($opId, $now + 90000);
+            $escalated = $refundStore->getIntent($opId);
+            self::assertSame(RefundStates::NATIVE_REVIEW, $escalated->projectionState());
+            self::assertSame('refund_unresolved_over_24h', $escalated->toArray()['review_reason']);
+        });
+    }
+
+    public function testSixLocalesCatalogsAndLocalizedReadmesParity(): void
+    {
+        self::assertSame(['en', 'ru', 'de', 'es', 'tr', 'zh-Hans'], Translation::supportedLocales());
+        self::assertSame('zh-Hans', Translation::resolveLocale('zh-CN'));
+        self::assertSame('en', Translation::resolveLocale('zh-TW'));
+        self::assertSame('ru', Translation::resolveLocale('russian'));
+        self::assertSame('de', Translation::resolveLocale('deutsch'));
+        self::assertSame('es', Translation::resolveLocale('espanol'));
+        self::assertSame('tr', Translation::resolveLocale('turkish'));
+
+        $en = Translation::catalog('en');
+        self::assertGreaterThan(25, count($en));
+        foreach (['ru', 'de', 'es', 'tr', 'zh-Hans'] as $locale) {
+            $loc = Translation::catalog($locale);
+            self::assertSame(array_keys($en), array_keys($loc), "Locale {$locale} keys must match en.php");
+            $identical = 0;
+            foreach ($en as $k => $v) {
+                self::assertNotSame('', trim($loc[$k]), "Locale {$locale}:{$k} must not be blank");
+                if ($loc[$k] === $v) {
+                    $identical++;
+                }
+            }
+            self::assertLessThan(count($en), $identical, "Locale {$locale} must not be copied verbatim from English");
+        }
+
+        $root = dirname(__DIR__);
+        $enReadme = (string) file_get_contents($root . '/README.md');
+        self::assertGreaterThan(500, strlen($enReadme));
+        foreach (['README.ru.md', 'README.tr.md', 'README.zh-CN.md', 'README.de.md', 'README.es.md'] as $file) {
+            $path = $root . '/' . $file;
+            self::assertTrue(is_file($path), 'Missing localized README: ' . $file);
+            $content = (string) file_get_contents($path);
+            self::assertGreaterThan(500, strlen($content), $file . ' must be > 500 bytes');
+            self::assertNotSame(trim($enReadme), trim($content), $file . ' must be translated');
+            self::assertStringContainsString('(' . $file . ')', $enReadme, 'README.md must link to ' . $file);
+            self::assertStringContainsString('(README.md)', $content, $file . ' must link back to README.md');
         }
     }
 
     /**
-     * Pure-PHP PKZIP 2.0 central directory entry reader (works with or without ext-zip).
-     *
-     * @return list<string>
+     * @return array<string, array<string, mixed>>
      */
-    private static function readZipEntryNames(string $zipPath): array
+    private static function sampleCredentials(): array
     {
-        $bytes = file_get_contents($zipPath);
-        self::assertIsString($bytes);
-        $len = strlen($bytes);
-        self::assertGreaterThan(22, $len);
+        return [
+            'sandbox' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => 'pk_test_ce_key_1',
+                'api_secret' => 'sk_test_ce_secret_1',
+                'project_id' => 'prj_test_ce_1',
+                'webhook_secret' => self::SANDBOX_WHSEC,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+            'live' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => 'pk_live_ce_key_1',
+                'api_secret' => 'sk_live_ce_secret_1',
+                'project_id' => 'prj_live_ce_1',
+                'webhook_secret' => self::LIVE_WHSEC,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+        ];
+    }
 
-        // Locate EOCD signature 0x06054b50 from end
-        $eocdPos = strrpos($bytes, "PK\x05\x06");
-        self::assertNotFalse($eocdPos, 'ZIP archive missing EOCD record');
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private static function jsonResponse(int $status, array $payload): HttpResponse
+    {
+        return new HttpResponse($status, (string) json_encode($payload, JSON_UNESCAPED_SLASHES), ['Content-Type' => 'application/json']);
+    }
 
-        $eocd = unpack('Vsig/vdisk/vcdDisk/ventriesDisk/ventriesTotal/VcdSize/VcdOffset/vcommentLen', substr($bytes, $eocdPos, 22));
-        self::assertIsArray($eocd);
-
-        $offset = $eocd['cdOffset'];
-        $end = $offset + $eocd['cdSize'];
-        $names = [];
-
-        while ($offset < $end) {
-            $header = unpack(
-                'Vsig/vmade/vneed/vflags/vmethod/vmtime/vmdate/Vcrc/Vcomp/Vuncomp/vnameLen/vextraLen/vcommentLen/vdiskStart/vintern/Vextern/VlocalOff',
-                substr($bytes, $offset, 46)
-            );
-            self::assertIsArray($header);
-            self::assertSame(0x02014b50, $header['sig']);
-            $name = substr($bytes, $offset + 46, $header['nameLen']);
-            $names[] = $name;
-            $offset += 46 + $header['nameLen'] + $header['extraLen'] + $header['commentLen'];
-        }
-
-        return $names;
+    private static function sign(string $secret, int $timestamp, string $rawBody): string
+    {
+        return 't=' . $timestamp . ',v1=' . hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
     }
 }
